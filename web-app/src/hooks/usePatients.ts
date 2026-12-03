@@ -208,23 +208,13 @@ export const usePatients = (token: string | null) => {
                                 tape_connected: !(isMOnline && isTapeUnplugged),
                                 finger_detected: isVOnline && isFinger !== undefined ? isFinger : false,
                                 is_obstructed: isVOnline && (isObs !== undefined ? isObs : !!existingTelem.is_obstructed),
+                                recorded_at: detail.recorded_at || detail.timestamp || new Date().toISOString()
                             },
                             baselineVitals: {
                                 heartRate: finalHr || 0,
                                 temperature: finalTemp || 0,
                                 spo2: finalSp || 0,
                                 moistureLevel: finalMoist || 0
-                            },
-                            latest_telemetry: {
-                                ...existingTelem,
-                                heart_rate: finalHr,
-                                temperature: finalTemp,
-                                spo2: finalSp,
-                                moisture: finalMoist,
-                                is_diaper_unclipped: isMOnline && isTapeUnplugged,
-                                tape_connected: !(isMOnline && isTapeUnplugged),
-                                finger_detected: isVOnline && isFinger !== undefined ? isFinger : false,
-                                recorded_at: detail.recorded_at || detail.timestamp || new Date().toISOString()
                             },
                             paired_devices: paired,
                             devices: paired

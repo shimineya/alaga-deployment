@@ -1632,6 +1632,7 @@ void loop() {
       static float lastACIR = 0;
       static bool isSlopeRising = false;
       static unsigned long lastPulseTime = 0;
+      static unsigned long prevBeatDelta = 0;
       static bool hasPulsePeak = false;
       static bool wasWristContact = false;
       static bool contactLossPending = false;
@@ -1656,6 +1657,7 @@ void loop() {
           contactStartTime = now;
           confirmedBeats = 0;
           smoothInstantBPM = 0.0;
+          prevBeatDelta = 0;
           skinVerified = false;
           sensorObstructed = false;
           fingerDetected = true; // Shows "Acquiring..." while verifying arterial pulse
@@ -1686,69 +1688,86 @@ void loop() {
         if (acRed < ppgRedMin) ppgRedMin = acRed;
         if (acRed > ppgRedMax) ppgRedMax = acRed;
 
-        bool beatDetected = checkForBeat(currentIR);
-
-        // Secondary peak detection on AC wave for wrist/light-touch placements
-        const float peakThreshold = 16.0;
+        // Zero-mean AC slope peak detector scaled proportionally to DC baseline (rejects flat rubber/table noise)
+        const float minPeakCounts = max(28.0f, dcIR * 0.00045f);
+        bool beatDetected = false;
         if (acIR > lastACIR) {
           isSlopeRising = true;
         } else if (acIR < lastACIR) {
-          beatDetected = beatDetected || (isSlopeRising && lastACIR >= peakThreshold);
+          beatDetected = (isSlopeRising && lastACIR >= minPeakCounts);
           isSlopeRising = false;
         }
         lastACIR = acIR;
 
-        // Reject static DC noise from inanimate objects right after initial EMA settling (> 700ms)
-        float acPtpIR = ppgIRMax - ppgIRMin;
+        // Reject static DC noise & ambient flicker after initial EMA settling (> 700ms)
+        const float acPtpIR = ppgIRMax - ppgIRMin;
+        const float minPtpCounts = max(45.0f, dcIR * 0.00080f); // >= 0.08% arterial Perfusion Index
+        const float maxPtpCounts = dcIR * 0.08f;                // Reject violent motion/drop spikes
         if (beatDetected && (now - contactStartTime > 700)) {
           unsigned long beatDelta = now - lastPulseTime;
 
-          // The first peak starts the interval. An expired interval starts a new sequence.
+          // The first peak starts the interval. An expired interval (> 1500ms) starts a new sequence.
           if (!hasPulsePeak || beatDelta > 1500) {
             hasPulsePeak = true;
             lastPulseTime = now;
+            prevBeatDelta = 0;
             confirmedBeats = 0;
             ppgIRMin = acIR; ppgIRMax = acIR;
             ppgRedMin = acRed; ppgRedMax = acRed;
-          } else if (beatDelta >= 400 && (acPtpIR >= 12.0 || fabsf(acIR) >= 12.0)) {
+          } else if (beatDelta >= 400 && acPtpIR >= minPtpCounts && acPtpIR <= maxPtpCounts) {
             lastPulseTime = now;
-            lastBeatDetectedTime = now;
-            float instantBPM = 60000.0 / (float)beatDelta;
 
-            if (confirmedBeats == 0) {
-              smoothInstantBPM = instantBPM;
-            } else {
-              smoothInstantBPM = (smoothInstantBPM * 0.65) + (instantBPM * 0.35);
+            // Verify physiological beat-to-beat rhythm consistency (rejects erratic inanimate noise spikes)
+            bool rhythmConsistent = true;
+            if (confirmedBeats >= 1 && prevBeatDelta > 0) {
+              const float deltaDiff = fabsf((float)beatDelta - (float)prevBeatDelta);
+              const float maxJitter = max(220.0f, (float)prevBeatDelta * 0.30f);
+              rhythmConsistent = (deltaDiff <= maxJitter);
             }
-            if (confirmedBeats < 2) confirmedBeats++;
 
-            // Require at least 2 genuine pulsatile beats to confirm living skin contact
-            if (confirmedBeats >= 2) {
-              if (!skinVerified) {
-                Serial.println("✅ [OPTICAL] Living skin arterial pulse verified! Streaming live vitals.");
+            if (!rhythmConsistent) {
+              prevBeatDelta = beatDelta;
+              confirmedBeats = 0;
+            } else {
+              prevBeatDelta = beatDelta;
+              lastBeatDetectedTime = now;
+              float instantBPM = 60000.0 / (float)beatDelta;
+
+              if (confirmedBeats == 0) {
+                smoothInstantBPM = instantBPM;
+              } else {
+                smoothInstantBPM = (smoothInstantBPM * 0.65) + (instantBPM * 0.35);
               }
-              skinVerified = true;
-              sensorObstructed = false;
-              fingerDetected = true;
-              beatAvg = (beatAvg <= 0.0) ? smoothInstantBPM : ((beatAvg * 0.70) + (instantBPM * 0.30));
+              if (confirmedBeats < 3) confirmedBeats++;
 
-              // Real SpO2 Calculation from physical PPG modulation
-              float ptpIR = ppgIRMax - ppgIRMin;
-              float ptpRed = ppgRedMax - ppgRedMin;
-              if (dcIR > 0 && dcRed > 0 && ptpIR >= 1.0 && ptpRed >= 1.0) {
-                float R = (ptpRed / dcRed) / (ptpIR / dcIR);
-                float calcSpO2 = 110.0 - (25.0 * R);
-                calcSpO2 = constrain(calcSpO2, 92.0, 99.5);
-                if (currentSpO2 <= 0.0) {
-                  currentSpO2 = calcSpO2;
-                } else {
-                  currentSpO2 = (currentSpO2 * 0.80) + (calcSpO2 * 0.20);
+              // Require at least 3 consistent pulsatile intervals (4 rhythmic peaks) to confirm living skin
+              if (confirmedBeats >= 3) {
+                if (!skinVerified) {
+                  Serial.println("✅ [OPTICAL] Living skin arterial pulse verified! Streaming live vitals.");
                 }
-              } else if (currentSpO2 <= 0.0 && dcIR > 5000 && dcRed > 5000) {
-                float dcRatio = dcRed / dcIR;
-                currentSpO2 = constrain(102.5 - (6.5 * dcRatio), 95.5, 99.4);
+                skinVerified = true;
+                sensorObstructed = false;
+                fingerDetected = true;
+                beatAvg = (beatAvg <= 0.0) ? smoothInstantBPM : ((beatAvg * 0.70) + (instantBPM * 0.30));
+
+                // Real SpO2 Calculation from physical PPG modulation
+                float ptpIR = ppgIRMax - ppgIRMin;
+                float ptpRed = ppgRedMax - ppgRedMin;
+                if (dcIR > 0 && dcRed > 0 && ptpIR >= 1.0 && ptpRed >= 1.0) {
+                  float R = (ptpRed / dcRed) / (ptpIR / dcIR);
+                  float calcSpO2 = 110.0 - (25.0 * R);
+                  calcSpO2 = constrain(calcSpO2, 92.0, 99.5);
+                  if (currentSpO2 <= 0.0) {
+                    currentSpO2 = calcSpO2;
+                  } else {
+                    currentSpO2 = (currentSpO2 * 0.80) + (calcSpO2 * 0.20);
+                  }
+                } else if (currentSpO2 <= 0.0 && dcIR > 5000 && dcRed > 5000) {
+                  float dcRatio = dcRed / dcIR;
+                  currentSpO2 = constrain(102.5 - (6.5 * dcRatio), 95.5, 99.4);
+                }
+                readTemperature();
               }
-              readTemperature();
             }
 
             // Reset peak-to-peak tracking for next beat
@@ -1757,23 +1776,26 @@ void loop() {
           }
         }
 
-        // Liveness timeout checks to detect inanimate/non-skin obstructions (table, paper, cloth, silicone)
+        // Liveness timeout checks to detect inanimate/non-skin obstructions (table, paper, cloth, rubber strap)
         if (!skinVerified) {
-          if (!sensorObstructed && (now - contactStartTime >= 6000) && confirmedBeats < 2) {
+          if (!sensorObstructed && (now - contactStartTime >= 7000) && confirmedBeats < 3) {
             sensorObstructed = true;
             fingerDetected = false;
+            confirmedBeats = 0;
+            prevBeatDelta = 0;
             beatAvg = 0.0;
             currentSpO2 = 0.0;
             temperatureC = 0.0;
-            Serial.println("🚫 [OPTICAL] Non-skin surface or obstruction detected (no arterial pulse). Reporting OBSTRUCTED.");
+            Serial.println("🚫 [OPTICAL] Non-skin surface or obstruction detected (no rhythmic arterial pulse). Reporting OBSTRUCTED.");
           }
         } else {
-          // If skin was previously verified but pulsatile beats disappear for > 10s while covered -> OBSTRUCTED
-          if (now - lastBeatDetectedTime >= 10000) {
+          // If skin was previously verified but pulsatile beats disappear for > 8s while covered -> OBSTRUCTED
+          if (now - lastBeatDetectedTime >= 8000) {
             sensorObstructed = true;
             skinVerified = false;
             fingerDetected = false;
             confirmedBeats = 0;
+            prevBeatDelta = 0;
             beatAvg = 0.0;
             currentSpO2 = 0.0;
             temperatureC = 0.0;
@@ -1799,7 +1821,7 @@ void loop() {
         static unsigned long lastOptDebug = 0;
         if (millis() - lastOptDebug > 2000) {
           lastOptDebug = millis();
-          Serial.println("📊 [WRIST-PPG] IR=" + String(currentIR) + " | Red=" + String(currentRed) + " | AC=" + String(acIR, 1) + " | Beats=" + String(confirmedBeats) + " | Verified=" + String(skinVerified ? "YES" : "NO") + " | Obstructed=" + String(sensorObstructed ? "YES" : "NO") + " | BPM=" + String(beatAvg, 1) + " | SpO2=" + String(currentSpO2, 1) + "% | Temp=" + String(temperatureC, 1) + "°C");
+          Serial.println("📊 [WRIST-PPG] IR=" + String(currentIR) + " | Red=" + String(currentRed) + " | AC=" + String(acIR, 1) + " | PtP=" + String(acPtpIR, 1) + " | Beats=" + String(confirmedBeats) + " | Verified=" + String(skinVerified ? "YES" : "NO") + " | Obstructed=" + String(sensorObstructed ? "YES" : "NO") + " | BPM=" + String(beatAvg, 1) + " | SpO2=" + String(currentSpO2, 1) + "% | Temp=" + String(temperatureC, 1) + "°C");
         }
 
       } else {
@@ -1816,6 +1838,7 @@ void loop() {
           skinVerified         = false;
           sensorObstructed     = false;
           confirmedBeats       = 0;
+          prevBeatDelta        = 0;
           smoothInstantBPM     = 0.0;
           beatAvg              = 0.0;
           currentSpO2          = 0.0;
@@ -1825,7 +1848,7 @@ void loop() {
           lastACIR             = 0;
           isSlopeRising        = false;
           lastPulseTime        = 0;
-          hasPulsePeak        = false;
+          hasPulsePeak         = false;
           lastBeatDetectedTime = 0;
           contactStartTime     = 0;
           ppgIRMin             = 0;

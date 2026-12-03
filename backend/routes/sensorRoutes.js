@@ -906,7 +906,7 @@ router.get(
                         FROM sensor_readings
                         WHERE patient_id = $1
                     )
-                    SELECT heart_rate, spo2, temperature, moisture_value, recorded_at
+                    SELECT heart_rate, spo2, temperature, moisture_value, COALESCE(is_obstructed, false) AS is_obstructed, recorded_at
                     FROM sensor_readings, max_time
                     WHERE patient_id = $1
                       AND recorded_at >= (max_time.latest_time - INTERVAL '${intervalStr}')
@@ -918,7 +918,7 @@ router.get(
                 // If window query returns fewer than 5 records, fall back to recent readings so graphs are never empty
                 if (result.rows.length < 5) {
                     const fallback = await pool.query(
-                        `SELECT heart_rate, spo2, temperature, moisture_value, recorded_at
+                        `SELECT heart_rate, spo2, temperature, moisture_value, COALESCE(is_obstructed, false) AS is_obstructed, recorded_at
                          FROM sensor_readings
                          WHERE patient_id = $1
                          ORDER BY recorded_at DESC
@@ -931,7 +931,7 @@ router.get(
                 }
             } else {
                 result = await pool.query(
-                    `SELECT heart_rate, spo2, temperature, moisture_value, recorded_at
+                    `SELECT heart_rate, spo2, temperature, moisture_value, COALESCE(is_obstructed, false) AS is_obstructed, recorded_at
                      FROM sensor_readings
                      WHERE patient_id = $1
                      ORDER BY recorded_at DESC

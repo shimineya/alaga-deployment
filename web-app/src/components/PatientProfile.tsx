@@ -305,10 +305,11 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
               temperature: Number(row.temperature) || 0,
               spo2: Number(row.spo2) || 0,
               moistureLevel: Number(row.moisture_value ?? row.moisture) || 0,
+              is_obstructed: !!row.is_obstructed,
             })));
           } else if ((patient as any)?.latest_telemetry) {
             const telem = (patient as any).latest_telemetry;
-            if (telem.heart_rate || telem.temperature || telem.spo2 || telem.moisture || telem.moisture_value) {
+            if (telem.heart_rate || telem.temperature || telem.spo2 || telem.moisture || telem.moisture_value || telem.is_obstructed) {
               setVitalSigns([{
                 id: `v-telem-${Date.now()}`,
                 patientId: String(patient.id || (patient as any)?.patient_id || ''),
@@ -317,6 +318,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
                 temperature: Number(telem.temperature) || 0,
                 spo2: Number(telem.spo2) || 0,
                 moistureLevel: Number(telem.moisture ?? telem.moisture_value) || 0,
+                is_obstructed: !!telem.is_obstructed,
               }]);
             }
           }
@@ -458,6 +460,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
               const isVOnline = isVS ? isAct : (detail.is_vitals_active !== undefined ? !!detail.is_vitals_active : (patient as any)?.is_vitals_online);
               const isMOnline = isSD ? isAct : (detail.is_moisture_active !== undefined ? !!detail.is_moisture_active : (patient as any)?.is_moisture_online);
               const isTapeUnplugged = detail.is_diaper_unclipped === true || detail.tape_connected === false || detail.latest_telemetry?.is_diaper_unclipped === true || detail.latest_telemetry?.tape_connected === false || (rawMoist !== undefined && rawMoist !== null && Number(rawMoist) < 0);
+              const isObsEvent = detail.is_obstructed !== undefined ? !!detail.is_obstructed : (detail.latest_telemetry?.is_obstructed !== undefined ? !!detail.latest_telemetry?.is_obstructed : undefined);
               setVitalSigns(prev => {
                 const prevVital = prev[prev.length - 1];
                 const finalHr = isVOnline ? (rawHr !== undefined && rawHr !== null && (!isSD || Number(rawHr) > 0) ? Number(rawHr) : (prevVital?.heartRate ?? 0)) : 0;
@@ -475,6 +478,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
                     temperature: finalTemp,
                     spo2: finalSp,
                     moistureLevel: finalMoist,
+                    is_obstructed: isVOnline && (isObsEvent !== undefined ? isObsEvent : (isSD ? !!(prevVital as any)?.is_obstructed : false)),
                   }
                 ];
               });
@@ -515,6 +519,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
         temperature: effectiveTemp !== null && effectiveTemp !== undefined ? Number(effectiveTemp) : 0,
         spo2: effectiveSpo2 !== null && effectiveSpo2 !== undefined ? Number(effectiveSpo2) : 0,
         moistureLevel: effectiveMoist !== null && effectiveMoist !== undefined ? Number(effectiveMoist) : 0,
+        is_obstructed: latestHistoryVital ? !!(latestHistoryVital as any).is_obstructed : !!latestTelem?.is_obstructed,
       }
     : null;
 
@@ -638,7 +643,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
               const hr = latestVital ? Math.round(latestVital.heartRate) : null;
               const isFingerOnSensor = !!(latestTelem?.finger_detected);
               const isCalibrating = effectiveVitalsOnline && isFingerOnSensor && (hr === 0 || hr === null);
-              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed) && (hr === 0 || hr === null);
+              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed || (latestVital as any)?.is_obstructed) && (hr === 0 || hr === null);
               const isMisaligned = effectiveVitalsOnline && !isCalibrating && (hr === 0 || hr === null);
               const isCrit = effectiveVitalsOnline && hr !== null && !isMisaligned && !isCalibrating && (hr > 130 || hr < 50);
               const isWarn = effectiveVitalsOnline && hr !== null && !isMisaligned && !isCalibrating && (hr > 100 || hr < 60) && !isCrit;
@@ -740,7 +745,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
               const sp = latestVital ? Math.round(latestVital.spo2) : null;
               const isFingerOnSensor = !!(latestTelem?.finger_detected);
               const isCalibrating = effectiveVitalsOnline && isFingerOnSensor && (hr === 0 || hr === null);
-              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed) && (hr === 0 || hr === null);
+              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed || (latestVital as any)?.is_obstructed) && (hr === 0 || hr === null);
               const isMisaligned = effectiveVitalsOnline && !isCalibrating && (temp === 0 || temp === null || temp <= 30.0 || hr === 0 || hr === null || sp === 0 || sp === null);
               const isCrit = effectiveVitalsOnline && temp !== null && !isMisaligned && !isCalibrating && (temp > 38.5 || temp < 35.0);
               const isWarn = effectiveVitalsOnline && temp !== null && !isMisaligned && !isCalibrating && (temp > 37.5 || temp < 36.0) && !isCrit;
@@ -840,7 +845,7 @@ export const PatientProfile: React.FC<PatientProfileProps> = ({ patient: initial
               const spo2 = latestVital ? Math.round(latestVital.spo2) : null;
               const isFingerOnSensor = !!(latestTelem?.finger_detected);
               const isCalibrating = effectiveVitalsOnline && isFingerOnSensor && (spo2 === 0 || spo2 === null);
-              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed) && (spo2 === 0 || spo2 === null);
+              const isObstructed = effectiveVitalsOnline && !isCalibrating && !!(latestTelem?.is_obstructed || (latestVital as any)?.is_obstructed) && (spo2 === 0 || spo2 === null);
               const isMisaligned = effectiveVitalsOnline && !isCalibrating && (spo2 === 0 || spo2 === null);
               const isCrit = effectiveVitalsOnline && spo2 !== null && !isMisaligned && !isCalibrating && spo2 < 90;
               const isWarn = effectiveVitalsOnline && spo2 !== null && !isMisaligned && !isCalibrating && spo2 < 95 && !isCrit;

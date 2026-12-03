@@ -36,6 +36,10 @@
 #include "MAX30105.h"
 #include "heartRate.h"
 #include <math.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <new>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 
@@ -312,6 +316,28 @@ void bufferCurrentReading() {
   }
 }
 
+String buildOfflinePayload(const String& signalStr) {
+  String payload = "{";
+  payload += "\"device_id\":\"" + device_id + "\",";
+  payload += "\"device_token\":\"" + device_token + "\",";
+  payload += "\"device_type\":\"all_in_one\",";
+  payload += "\"setup_password\":\"" + ap_password + "\",";
+  payload += "\"is_offline_buffer\":true,";
+  payload += "\"offline_duration_ms\":" + String(millis() - offlineStartTime) + ",";
+  payload += "\"finger_detected\":" + String(latestOfflineData.finger_detected ? "true" : "false") + ",";
+  payload += "\"heart_rate\":" + String(latestOfflineData.heart_rate, 1) + ",";
+  payload += "\"spo2\":" + String(latestOfflineData.spo2, 1) + ",";
+  payload += "\"temperature\":" + String(latestOfflineData.temperature, 1) + ",";
+  payload += "\"moisture\":" + String(latestOfflineData.moisture) + ",";
+  payload += "\"battery\":" + String(latestOfflineData.battery) + ",";
+  payload += "\"signal\":\"" + signalStr + "\",";
+  payload += "\"seq\":" + String(latestOfflineData.seq) + ",";
+  payload += "\"uptime_ms\":" + String(latestOfflineData.timestamp_ms);
+  payload += "}";
+
+  return payload;
+}
+
 bool flushOfflineBuffer() {
   if (!hasPendingOfflineData || !latestOfflineData.isValid) return true;
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -338,24 +364,7 @@ bool flushOfflineBuffer() {
   int rssi = WiFi.RSSI();
   String signalStr = (rssi >= -65) ? "Excellent" : (rssi >= -75) ? "Good" : (rssi >= -85) ? "Fair" : "Poor";
 
-  String payload = "{";
-  payload += "\"device_id\":\"" + device_id + "\",";
-  payload += "\"device_token\":\"" + device_token + "\",";
-  payload += "\"device_type\":\"all_in_one\",";
-  payload += "\"setup_password\":\"" + ap_password + "\",";
-  payload += "\"is_offline_buffer\":true,";
-  payload += "\"offline_duration_ms\":" + String(millis() - offlineStartTime) + ",";
-  payload += "\"finger_detected\":" + String(latestOfflineData.finger_detected ? "true" : "false") + ",";
-  payload += "\"heart_rate\":" + String(latestOfflineData.heart_rate, 1) + ",";
-  payload += "\"spo2\":" + String(latestOfflineData.spo2, 1) + ",";
-  payload += "\"temperature\":" + String(latestOfflineData.temperature, 1) + ",";
-  payload += "\"moisture\":" + String(latestOfflineData.moisture) + ",";
-  payload += "\"battery\":" + String(latestOfflineData.battery) + ",";
-  payload += "\"signal\":\"" + signalStr + "\",";
-  payload += "\"seq\":" + String(latestOfflineData.seq) + ",";
-  payload += "\"uptime_ms\":" + String(latestOfflineData.timestamp_ms);
-  payload += "}";
-
+  const String payload = buildOfflinePayload(signalStr);
   int httpCode = http.POST(payload);
   http.end();
 
@@ -424,30 +433,62 @@ void sendImmediateOnlineHandshake() {
 // ==============================================================================
 // 2. BACKEND DATA TRANSMISSION WITH EMBEDDED SECURITY
 // ==============================================================================
-void sendToBackend() {
+struct TelemetryUpload {
+  String url;
+  String deviceId;
+  String token;
+  String payload;
+  String offlinePayload;
+  String response;
+  unsigned long offlineSequence = 0;
+  int code = 0;
+  int offlineCode = 0;
+};
+
+static QueueHandle_t telemetryResults = nullptr;
+static bool telemetryInFlight = false;
+
+static int postTelemetry(const TelemetryUpload& upload, const String& payload, String* response);
+
+static int postTelemetry(const TelemetryUpload& upload, const String& payload, String* response) {
+  HTTPClient http;
+  WiFiClient plainClient;
+  WiFiClientSecure secureClient;
+  if (upload.url.startsWith("https://")) {
+    secureClient.setInsecure();
+    http.begin(secureClient, upload.url);
+  } else {
+    http.begin(plainClient, upload.url);
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-Serial", upload.deviceId);
+  http.addHeader("X-Device-Token", upload.token);
+  http.addHeader("Authorization", "Bearer " + upload.token);
+  http.setTimeout(3000);
+  const int code = http.POST(payload);
+  if (code == 200 && response) *response = http.getString();
+  http.end();
+  return code;
+}
+
+void uploadTelemetry(void* argument) {
+  auto* upload = static_cast<TelemetryUpload*>(argument);
+  if (upload->offlinePayload.length() > 0) {
+    upload->offlineCode = postTelemetry(*upload, upload->offlinePayload, nullptr);
+  }
+  upload->code = postTelemetry(*upload, upload->payload, &upload->response);
+  xQueueSend(telemetryResults, &upload, portMAX_DELAY);
+  vTaskDelete(nullptr);
+}
+
+bool sendToBackend() {
+  if (telemetryInFlight) return false;
   if (WiFi.status() == WL_CONNECTED) {
-    // If pending offline data exists, flush it first
-    if (hasPendingOfflineData) {
-      flushOfflineBuffer();
-    }
-
-    HTTPClient http;
-    WiFiClient plainClient;
-    WiFiClientSecure secureClient;
-
-    if (server_url.startsWith("https://")) {
-      secureClient.setInsecure(); // Bypass CA verification for Render cloud TLS
-      http.begin(secureClient, server_url);
-    } else {
-      http.begin(plainClient, server_url);
-    }
-
-    // [OWASP A07] Hardware Security Headers
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Serial", device_id);
-    http.addHeader("X-Device-Token", device_token);
-    http.addHeader("Authorization", "Bearer " + device_token);
-    http.setTimeout(3000); // 3-second non-blocking timeout prevents loop freezes
+    if (!telemetryResults) telemetryResults = xQueueCreate(1, sizeof(TelemetryUpload*));
+    if (!telemetryResults) return false;
+    auto* upload = new (std::nothrow) TelemetryUpload;
+    if (!upload) return false;
 
     // Determine Wi-Fi Signal Strength
     int rssi = WiFi.RSSI();
@@ -475,62 +516,78 @@ void sendToBackend() {
     payload += "\"uptime_ms\":" + String(millis());
     payload += "}";
 
-    int httpCode = http.POST(payload);
-    lastBackendCode = httpCode;
+    upload->url = server_url;
+    upload->deviceId = device_id;
+    upload->token = device_token;
+    upload->payload = payload;
+    if (hasPendingOfflineData && latestOfflineData.isValid) {
+      upload->offlinePayload = buildOfflinePayload(signalStr);
+      upload->offlineSequence = latestOfflineData.seq;
+    }
+    if (xTaskCreate(uploadTelemetry, "vitals-http", 8192, upload, 1, nullptr) != pdPASS) {
+      delete upload;
+      return false;
+    }
+    telemetryInFlight = true;
+  } else {
+    bufferCurrentReading();
+  }
+  return true;
+}
 
-    if (httpCode == 200) {
-      isDevicePaired = true;
-      isCurrentlyOffline = false;
-      // Over-the-air config sync: update setup password if changed from web/mobile app
-      String resp = http.getString();
-      int passIdx = resp.indexOf("\"setup_password\":\"");
-      if (passIdx >= 0) {
-        int startP = passIdx + 18;
-        int endP = resp.indexOf("\"", startP);
-        if (endP > startP) {
-          String cloudPass = resp.substring(startP, endP);
-          cloudPass.trim();
-          if (cloudPass.length() >= 8 && cloudPass != ap_password) {
-            ap_password = cloudPass;
-            preferences.begin("alaga-cfg", false);
-            preferences.putString("appass", ap_password);
-            preferences.end();
-            Serial.println("🔄 [CONFIG SYNC] Updated setup hotspot password from cloud: " + ap_password);
-          }
+void handleTelemetryResult() {
+  TelemetryUpload* upload = nullptr;
+  if (!telemetryInFlight || xQueueReceive(telemetryResults, &upload, 0) != pdTRUE) return;
+  telemetryInFlight = false;
+  if (upload->url != server_url || upload->deviceId != device_id || upload->token != device_token) {
+    delete upload;
+    return;
+  }
+  if (upload->offlineCode == 200 && hasPendingOfflineData &&
+      latestOfflineData.seq == upload->offlineSequence) {
+    hasPendingOfflineData = false;
+    latestOfflineData.isValid = false;
+  }
+  const int httpCode = upload->code;
+  lastBackendCode = httpCode;
+
+  if (httpCode == 200) {
+    isDevicePaired = true;
+    isCurrentlyOffline = false;
+    // Over-the-air config sync: update setup password if changed from web/mobile app
+    const String& resp = upload->response;
+    int passIdx = resp.indexOf("\"setup_password\":\"");
+    if (passIdx >= 0) {
+      int startP = passIdx + 18;
+      int endP = resp.indexOf("\"", startP);
+      if (endP > startP) {
+        String cloudPass = resp.substring(startP, endP);
+        cloudPass.trim();
+        if (cloudPass.length() >= 8 && cloudPass != ap_password) {
+          ap_password = cloudPass;
+          preferences.begin("alaga-cfg", false);
+          preferences.putString("appass", ap_password);
+          preferences.end();
+          Serial.println("🔄 [CONFIG SYNC] Updated setup hotspot password from cloud.");
         }
       }
-    } else if (httpCode <= 0) {
-      // Internet / server unreachable: buffer latest reading
-      bufferCurrentReading();
-    } else if (httpCode == 422) {
-      isDevicePaired = false;
-      Serial.println("⚠️ [ALAGA ALERT] Device " + device_id + " is unpaired (No active patient assigned).");
-    } else if (httpCode == 401) {
-      isDevicePaired = false;
-      Serial.println("⛔ [SECURITY ERROR] Device token authentication failed! Check device_token in /setup.");
-    } else if (httpCode == 403) {
-      isDevicePaired = false;
-      Serial.println("⛔ [SECURITY ERROR] Device serial " + device_id + " is not whitelisted.");
     }
-
-    Serial.print("[HTTP OUT] Telemetry POST (Code ");
-    Serial.print(httpCode);
-    Serial.print("): ");
-    Serial.println(payload);
-
-    http.end();
-    if (sensorFound) {
-      particleSensor.clearFIFO(); // Clear FIFO backlog accumulated during network request
-    }
-  } else {
-    // Wi-Fi or connection lost: retain latest available clinical reading
+  } else if (httpCode <= 0) {
+    // Internet / server unreachable: buffer latest reading
     bufferCurrentReading();
-    if (isAPMode) {
-      Serial.println("ℹ️ [STATUS] In Secure Setup Mode (AP: " + String(DEFAULT_AP_SSID) + "). Configure at http://192.168.4.1/setup");
-    } else {
-      Serial.println("⚠️ [STATUS] Wi-Fi lost. Retaining data in offline buffer...");
-    }
+  } else if (httpCode == 422) {
+    isDevicePaired = false;
+    Serial.println("⚠️ [ALAGA ALERT] Device " + device_id + " is unpaired (No active patient assigned).");
+  } else if (httpCode == 401) {
+    isDevicePaired = false;
+    Serial.println("⛔ [SECURITY ERROR] Device token authentication failed! Check device_token in /setup.");
+  } else if (httpCode == 403) {
+    isDevicePaired = false;
+    Serial.println("⛔ [SECURITY ERROR] Device serial " + device_id + " is not whitelisted.");
   }
+
+  Serial.printf("[HTTP OUT] Telemetry POST (Code %d)\n", httpCode);
+  delete upload;
 }
 
 // ==============================================================================
@@ -1553,15 +1610,19 @@ void loop() {
     } else {
       // Diagnostic log printed to Serial Monitor every 2.0s
       static unsigned long lastDiag = 0;
-      if (millis() - lastDiag > 2000) {
-        lastDiag = millis();
+      static unsigned long previousSampleAt = 0;
+      static unsigned long maxSampleGap = 0;
+      const unsigned long sampledAt = millis();
+      const unsigned long sampleGap = sampledAt - previousSampleAt;
+      if (previousSampleAt != 0 && sampleGap > maxSampleGap) maxSampleGap = sampleGap;
+      previousSampleAt = sampledAt;
+      if (sampledAt - lastDiag > 2000) {
+        lastDiag = sampledAt;
+        Serial.printf("[PPG TIMING] Max sample gap: %lu ms\n", maxSampleGap);
+        maxSampleGap = 0;
         Serial.printf("🔍 [OPTICAL] IR: %ld | Red: %ld | Skin: %s | Obstructed: %s | BPM: %.1f | SpO2: %.1f%% | Temp: %.1f°C\n",
           currentIR, currentRed, skinVerified ? "YES" : (fingerDetected ? "VERIFYING" : "NO"), sensorObstructed ? "YES" : "NO", beatAvg, currentSpO2, temperatureC);
       }
-
-      // Optical proximity window (skin or covering surface reflects BOTH IR and Red within ADC range)
-      // Open air produces < 35,000 IR; ambient glare saturation produces >= 210,000
-      bool validWristContact = (currentIR >= 35000 && currentIR <= 210000 && currentRed >= 25000 && currentRed <= 210000);
 
       // Optical filter, peak detector, & living-skin liveness verification states
       static float dcIR = 0;
@@ -1571,15 +1632,23 @@ void loop() {
       static float lastACIR = 0;
       static bool isSlopeRising = false;
       static unsigned long lastPulseTime = 0;
+      static bool hasPulsePeak = false;
       static bool wasWristContact = false;
-      static int contactAbsentCount = 0;
+      static bool contactLossPending = false;
+      static unsigned long contactLostAt = 0;
       static unsigned long contactStartTime = 0;
       static int confirmedBeats = 0;
       static float smoothInstantBPM = 0.0;
 
+      const unsigned long now = millis();
+      // Use a lower threshold to retain contact when wrist movement changes the DC level.
+      const long minIR = wasWristContact ? 22000 : 28000;
+      const long minRed = wasWristContact ? 15000 : 20000;
+      const bool validWristContact = currentIR >= minIR && currentIR <= 210000
+                                  && currentRed >= minRed && currentRed <= 210000;
+
       if (validWristContact) {
-        contactAbsentCount = 0;
-        unsigned long now = millis();
+        contactLossPending = false;
 
         // Transition from NO contact -> optical proximity detected (begin skin pulse verification)
         if (!wasWristContact) {
@@ -1595,8 +1664,7 @@ void loop() {
           dcRed = (float)currentRed;
           lastACIR = 0;
           isSlopeRising = false;
-          lastPulseTime = now;
-          lastBeatDetectedTime = now;
+          hasPulsePeak = false;
           ppgIRMin = 0; ppgIRMax = 0;
           ppgRedMin = 0; ppgRedMax = 0;
           beatAvg = 0.0;
@@ -1621,14 +1689,12 @@ void loop() {
         bool beatDetected = checkForBeat(currentIR);
 
         // Secondary peak detection on AC wave for wrist/light-touch placements
-        if (!beatDetected && (now - lastPulseTime > 400)) {
-          float peakThreshold = 16.0;
-          if (!isSlopeRising && acIR > peakThreshold && acIR > lastACIR) {
-            isSlopeRising = true;
-          } else if (isSlopeRising && acIR < lastACIR && acIR > peakThreshold) {
-            isSlopeRising = false;
-            beatDetected = true;
-          }
+        const float peakThreshold = 16.0;
+        if (acIR > lastACIR) {
+          isSlopeRising = true;
+        } else if (acIR < lastACIR) {
+          beatDetected = beatDetected || (isSlopeRising && lastACIR >= peakThreshold);
+          isSlopeRising = false;
         }
         lastACIR = acIR;
 
@@ -1637,8 +1703,14 @@ void loop() {
         if (beatDetected && (now - contactStartTime > 700)) {
           unsigned long beatDelta = now - lastPulseTime;
 
-          // Validate physiological heart interval (40-150 BPM) AND non-flat AC modulation (>= 12 counts)
-          if (beatDelta >= 400 && beatDelta <= 1500 && (acPtpIR >= 12.0 || fabsf(acIR) >= 12.0)) {
+          // The first peak starts the interval. An expired interval starts a new sequence.
+          if (!hasPulsePeak || beatDelta > 1500) {
+            hasPulsePeak = true;
+            lastPulseTime = now;
+            confirmedBeats = 0;
+            ppgIRMin = acIR; ppgIRMax = acIR;
+            ppgRedMin = acRed; ppgRedMax = acRed;
+          } else if (beatDelta >= 400 && (acPtpIR >= 12.0 || fabsf(acIR) >= 12.0)) {
             lastPulseTime = now;
             lastBeatDetectedTime = now;
             float instantBPM = 60000.0 / (float)beatDelta;
@@ -1648,7 +1720,7 @@ void loop() {
             } else {
               smoothInstantBPM = (smoothInstantBPM * 0.65) + (instantBPM * 0.35);
             }
-            confirmedBeats++;
+            if (confirmedBeats < 2) confirmedBeats++;
 
             // Require at least 2 genuine pulsatile beats to confirm living skin contact
             if (confirmedBeats >= 2) {
@@ -1682,8 +1754,6 @@ void loop() {
             // Reset peak-to-peak tracking for next beat
             ppgIRMin = acIR; ppgIRMax = acIR;
             ppgRedMin = acRed; ppgRedMax = acRed;
-          } else if (beatDelta > 1500) {
-            lastPulseTime = now;
           }
         }
 
@@ -1733,13 +1803,15 @@ void loop() {
         }
 
       } else {
-        // Wrist contact lost in open air: declare misaligned immediately
-        contactAbsentCount++;
-        if (contactAbsentCount >= 1) {
-          if (wasWristContact) {
-            Serial.println("🖐️ [OPTICAL] Sensor detached from wrist/finger. Reporting misaligned status immediately.");
-            wasWristContact = false;
-          }
+        // Ignore brief drops in reflectance before clearing the pulse acquisition.
+        if (wasWristContact && !contactLossPending) {
+          contactLossPending = true;
+          contactLostAt = now;
+        }
+        if (wasWristContact && now - contactLostAt >= 350) {
+          Serial.println("[OPTICAL] Sensor detached. Reporting misaligned status.");
+          wasWristContact = false;
+          contactLossPending = false;
           fingerDetected       = false;
           skinVerified         = false;
           sensorObstructed     = false;
@@ -1753,6 +1825,7 @@ void loop() {
           lastACIR             = 0;
           isSlopeRising        = false;
           lastPulseTime        = 0;
+          hasPulsePeak        = false;
           lastBeatDetectedTime = 0;
           contactStartTime     = 0;
           ppgIRMin             = 0;
@@ -1832,9 +1905,6 @@ void loop() {
       WiFi.setSleep(WIFI_PS_MIN_MODEM); // Enable 802.11 modem sleep to conserve battery
       WiFi.setTxPower(WIFI_POWER_13dBm);
       sendImmediateOnlineHandshake();
-      if (hasPendingOfflineData) {
-        flushOfflineBuffer();
-      }
       needInitialSend = true;
     }
   } else {
@@ -1845,6 +1915,8 @@ void loop() {
   // 7. IMMEDIATE TELEMETRY TRIGGER LOGIC
   // Immediately transmits readings when real clinical changes occur
   // ============================================================================
+  handleTelemetryResult();
+  static bool telemetryPending = false;
   bool immediateTrigger = false;
 
   // Trigger A: Initial connection transmission
@@ -1886,9 +1958,10 @@ void loop() {
 
   // 8. Continuous 2.0s Dispatch Cadence (plus instant triggers on touch/detachment)
   unsigned long currentCadence = 2000;
-  if (immediateTrigger || (millis() - lastSendTime >= currentCadence)) {
+  telemetryPending = telemetryPending || immediateTrigger;
+  if ((telemetryPending || millis() - lastSendTime >= currentCadence) && sendToBackend()) {
+    telemetryPending = false;
     lastSendTime = millis();
-    sendToBackend();
   }
 
   delay(6);

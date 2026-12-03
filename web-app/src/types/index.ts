@@ -108,6 +108,7 @@ export interface VitalSign {
   temperature: number;
   spo2: number;
   moistureLevel: number;
+  is_obstructed?: boolean;
 }
 
 export interface Alert {
